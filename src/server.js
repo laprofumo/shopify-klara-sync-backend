@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {AppError,localDate,addDays,validDate,range,klaraInput,parseCsv} from './model.js';
 import {openStorage} from './storage.js';
 import {shopifyClient} from './shopify.js';
-import {sendDayToKlara} from './klara.js';
+import {sendDayToKlara,klaraClient} from './klara.js';
 
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'});res.end(JSON.stringify(value));};
 async function readJson(req){
@@ -16,7 +16,7 @@ async function readJson(req){
 }
 function equal(a,b){return timingSafeEqual(createHash('sha256').update(a).digest(),createHash('sha256').update(b).digest());}
 const safeDate=d=>{validDate(d);if(d>=localDate())throw new AppError(400,'Nur abgeschlossene Tage (bis gestern) sind zulässig.');return d;};
-export function createApp({store,shopify,secret,origins=['https://dashing-pika-cb19be.netlify.app'],clock=()=>new Date(),automatic=true,autoFrom=null}){
+export function createApp({store,shopify,klara=klaraClient({}),secret,origins=['https://dashing-pika-cb19be.netlify.app'],clock=()=>new Date(),automatic=true,autoFrom=null}){
   if(typeof secret!=='string'||secret.length<32)throw Error('CONNECTOR_ACCESS_TOKEN muss mindestens 32 Zeichen haben.');
   const active=new Map();let scheduledRunning=false;
   const autoEnabled=()=>store.setting('auto_enabled')==null?automatic:store.setting('auto_enabled')==='true';
@@ -50,7 +50,7 @@ export function createApp({store,shopify,secret,origins=['https://dashing-pika-c
     active.set(date,promise);
     try{return await promise;}finally{active.delete(date);}
   }
-  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:false,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
+  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:klara.configured,klaraWriteEnabled:klara.writeEnabled,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
   async function tick(){
     if(scheduledRunning)return;
     scheduledRunning=true;
@@ -94,14 +94,15 @@ export function createApp({store,shopify,secret,origins=['https://dashing-pika-c
       if(method==='POST'&&p==='/api/import/2025/run')return json(res,202,startImport('2025-01-01','2025-12-31'));
       if(method==='POST'&&p==='/api/import/run'){const body=await readJson(req);return json(res,202,startImport(body.from,body.to));}
       if(method==='POST'&&p==='/api/settings/automatic'){const body=await readJson(req);if(typeof body.enabled!=='boolean')throw new AppError(400,'enabled muss boolean sein.');store.setSetting('auto_enabled',String(body.enabled));store.log(null,'automatic_changed',{enabled:body.enabled});return json(res,200,status());}
-      const m=p.match(/^\/api\/day\/(\d{4}-\d{2}-\d{2})(?:\/(prepare|klara|send|ignore))?$/);
+      const m=p.match(/^\/api\/day\/(\d{4}-\d{2}-\d{2})(?:\/(prepare|klara|send|ignore|preview))?$/);
       if(m){
         const date=safeDate(m[1]),action=m[2];
         if(method==='GET'&&!action)return json(res,200,store.getDay(date)||{date,shopify:null,klara:null,status:'missing_shopify',bookingStatus:'not_connected',difference:null});
         if(method==='POST'&&action==='prepare')return json(res,200,await prepare(date,'manual',true));
         if(method==='POST'&&action==='klara'){const body=await readJson(req);store.setKlara([klaraInput({...body,date})],'manual');return json(res,200,store.getDay(date));}
         if(method==='POST'&&action==='ignore'){const body=await readJson(req);if(typeof body.ignored!=='boolean')throw new AppError(400,'ignored muss boolean sein.');store.setIgnored(date,body.ignored);return json(res,200,store.getDay(date));}
-        if(method==='POST'&&action==='send'){store.log(date,'booking_blocked',{reason:'Klara API not connected'});await sendDayToKlara();}
+        if(method==='POST'&&action==='preview'){const draft=await klara.preview(date,shopify);store.setShopify(date,draft.summary,'klara_preview');return json(res,200,store.savePreview(date,draft));}
+        if(method==='POST'&&action==='send'){if(!klara.writeEnabled){store.log(date,'booking_blocked',{reason:'Klara write disabled'});await sendDayToKlara();}return json(res,200,await klara.send(date,shopify,store,await readJson(req)));}
       }
       return json(res,404,{error:'Nicht gefunden.'});
     }catch(e){console.error('[Connector]',e instanceof AppError?e.message:'Interner Fehler');return json(res,e instanceof AppError?e.status:500,{error:e instanceof AppError?e.message:'Interner Fehler. Bitte Protokoll prüfen.'});}
@@ -115,7 +116,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
   if(prod&&(!dir||!isAbsolute(dir)))throw Error('DATA_DIR muss auf ein persistentes Volume zeigen.');
   const filename=resolve(dir||'data','connector.sqlite');
   const store=openStorage(filename);
-  const app=createApp({store,shopify:shopifyClient(),secret:process.env.CONNECTOR_ACCESS_TOKEN,origins:(process.env.ALLOWED_ORIGINS||'https://dashing-pika-cb19be.netlify.app').split(',').map(s=>s.trim()),automatic:process.env.AUTO_CLOSE_ENABLED!=='false',autoFrom:process.env.AUTO_CLOSE_FROM||null});
+  const app=createApp({store,shopify:shopifyClient(),klara:klaraClient(),secret:process.env.CONNECTOR_ACCESS_TOKEN,origins:(process.env.ALLOWED_ORIGINS||'https://dashing-pika-cb19be.netlify.app').split(',').map(s=>s.trim()),automatic:process.env.AUTO_CLOSE_ENABLED!=='false',autoFrom:process.env.AUTO_CLOSE_FROM||null});
   app.server.listen(Number(process.env.PORT)||3000,()=>console.log('Connector v2 bereit – Klara-Schreibzugriff deaktiviert.'));
   const timer=setInterval(()=>app.tick().catch(()=>console.error('Scheduler-Fehler')),60000);app.tick().catch(()=>console.error('Scheduler-Fehler'));
   function shutdown(){clearInterval(timer);app.server.close(()=>{store.close();process.exit(0);});}

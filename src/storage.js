@@ -13,6 +13,7 @@ export function openStorage(filename, now=()=>new Date().toISOString()) {
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, date TEXT, action TEXT NOT NULL, detail TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS ignored_days(date TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS booking_previews(date TEXT PRIMARY KEY, draft TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS booking_guard(booking_key TEXT PRIMARY KEY, date TEXT NOT NULL UNIQUE, state TEXT NOT NULL, external_id TEXT UNIQUE);
   `);
   const one=db.prepare('SELECT * FROM days WHERE date=?');
@@ -24,7 +25,7 @@ export function openStorage(filename, now=()=>new Date().toISOString()) {
   const shape=r=>{
     if(!r)return null;
     const shopify=decode(r.shopify), klara=decode(r.klara);
-    return {date:r.date,shopify,klara,shopifyAt:r.shopify_at,klaraAt:r.klara_at,error:r.error,bookingKey:r.booking_key,bookingStatus:'not_connected',ignored:!!db.prepare('SELECT 1 FROM ignored_days WHERE date=?').get(r.date),...comparison(shopify,klara)};
+    return {date:r.date,shopify,klara,shopifyAt:r.shopify_at,klaraAt:r.klara_at,error:r.error,bookingKey:r.booking_key,preview:decode(db.prepare('SELECT draft FROM booking_previews WHERE date=?').get(r.date)?.draft),bookingStatus:db.prepare('SELECT state FROM booking_guard WHERE date=?').get(r.date)?.state||'not_connected',ignored:!!db.prepare('SELECT 1 FROM ignored_days WHERE date=?').get(r.date),...comparison(shopify,klara)};
   };
   function setShopify(date,summary,source) {
     return tx(()=>{ensure(date);const old=one.get(date);const prior=decode(old.shopify);
@@ -42,6 +43,8 @@ export function openStorage(filename, now=()=>new Date().toISOString()) {
   return {db,setShopify,setKlara,getDay:d=>shape(one.get(d)),listDays:(a,b)=>db.prepare('SELECT * FROM days WHERE date BETWEEN ? AND ? ORDER BY date DESC').all(a,b).map(shape),
     setError(date,message,source){tx(()=>{ensure(date);db.prepare('UPDATE days SET error=? WHERE date=?').run(message,date);log(date,'shopify_error',{source,message});});},
     setIgnored(date,ignored){tx(()=>{ensure(date);if(ignored)db.prepare('INSERT OR IGNORE INTO ignored_days(date) VALUES(?)').run(date);else db.prepare('DELETE FROM ignored_days WHERE date=?').run(date);log(date,ignored?'day_ignored':'day_restored',{});});},
+    savePreview(date,draft){return tx(()=>{ensure(date);db.prepare('INSERT INTO booking_previews(date,draft) VALUES(?,?) ON CONFLICT(date) DO UPDATE SET draft=excluded.draft').run(date,encode(draft));log(date,'booking_preview',{digest:draft.digest,orders:draft.orders.map(o=>o.name)});return shape(one.get(date));});},
+    bookingOutcome(date,state,id){tx(()=>{db.prepare('UPDATE booking_guard SET state=?,external_id=? WHERE date=?').run(state,id,date);log(date,'booking_'+state,{externalId:id});});},
     reserveBooking(date){return tx(()=>{ensure(date);const bookingKey=key(date);const result=db.prepare("INSERT OR IGNORE INTO booking_guard(booking_key,date,state) VALUES(?,?,'reserved')").run(bookingKey,date);return {bookingKey,reserved:result.changes===1};});},
     log(date,action,detail){log(date,action,detail);},
     audit(limit=100){return db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(limit).map(r=>({...r,detail:decode(r.detail)}));},

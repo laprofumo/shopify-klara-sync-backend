@@ -47,20 +47,45 @@ export function shopifyClient(env=process.env,fetcher=fetch) {
     }
     throw new AppError(502,'Shopify-Limit erreicht.');
   }
-  return {configured:true,sources,async collect(date){
+  async function fetchOrders(date){
     if(date<addDays(localDate(),-59)){
       const response=await request(origin+'/admin/oauth/access_scopes.json');
       const json=await response.json();
       if(!json.access_scopes?.some(s=>s.handle==='read_all_orders'))throw new AppError(422,'Shopify-Berechtigung read_all_orders fehlt; historische Tage können nicht zuverlässig abgerufen werden.');
     }
     const {from,until}=dayWindow(date);
-    const params=new URLSearchParams({status:'any',created_at_min:from,created_at_max:until,limit:'250',order:'created_at asc',fields:'id,created_at,cancelled_at,test,source_name,financial_status,currency,total_price,total_tax,current_total_price,total_outstanding,line_items,refunds'});
+    const params=new URLSearchParams({status:'any',created_at_min:from,created_at_max:until,limit:'250',order:'created_at asc',fields:'id,name,shipping_lines,taxes_included,created_at,cancelled_at,test,source_name,financial_status,currency,total_price,total_tax,current_total_price,total_outstanding,line_items,refunds'});
     let url=origin+'/admin/api/'+version+'/orders.json?'+params;
     const orders=[];const seen=new Set();
     while(url){if(seen.size>=100||seen.has(url))throw new AppError(502,'Shopify-Seitenlimit überschritten; keine unvollständigen Tagesdaten gespeichert.');seen.add(url);
       const res=await request(url);const json=await res.json();if(!Array.isArray(json.orders))throw new AppError(502,'Shopify-Antwort ist ungültig.');orders.push(...json.orders);
       const link=res.headers.get('link')||'';url=link.match(/<([^>]+)>\s*;\s*rel="?next"?/i)?.[1]||null;
     }
-    return summarize(orders,date,sources);
-  }};
+    return orders;
+  }
+  return {configured:true,sources,async collect(date){return summarize(await fetchOrders(date),date,sources);},
+    async bookingOrders(date){
+      const orders=await fetchOrders(date), summary=summarize(orders,date,sources);
+      const eligible=orders.filter(o=>!o.test&&!o.cancelled_at&&o.source_name==='web'&&localDate(new Date(o.created_at))===date&&['paid','partially_refunded','refunded','partially_paid'].includes(o.financial_status));
+      const fail=()=>{throw new AppError(422,'Bestellung benötigt manuelle Prüfung (Zahlung, Gutschein, MWST oder Änderung).');};
+      if(summary.warnings.length||summary.giftCards||!eligible.length||eligible.length!==summary.orderCount)fail();
+      const result=[];
+      for(const o of eligible.sort((a,b)=>String(a.id).localeCompare(String(b.id)))){
+        const gross=cents(o.total_price),vat=cents(o.total_tax);
+        if(o.financial_status!=='paid'||!o.name||!/^\d+$/.test(String(o.id))||o.currency!=='CHF'||o.refunds?.length||cents(o.current_total_price)!==gross||cents(o.total_outstanding)!==0||gross<=0||vat<=0||o.taxes_included!==true)fail();
+        const taxable=[...o.line_items,...(o.shipping_lines||[]).filter(l=>cents(l.price)>0)];
+        if(taxable.some(l=>l.gift_card||!l.tax_lines?.length||l.tax_lines.some(t=>Number(t.rate)!==0.081))||taxable.reduce((n,l)=>n+l.tax_lines.reduce((m,t)=>m+cents(t.price),0),0)!==vat)fail();
+        const res=await request(origin+'/admin/api/'+version+'/orders/'+o.id+'/transactions.json');
+        const {transactions}=await res.json();
+        if(!Array.isArray(transactions)||transactions.some(t=>t.kind==='refund'))fail();
+        const payments=transactions.filter(t=>t.status==='success'&&['sale','capture'].includes(t.kind));
+        if(payments.length!==1)fail();
+        const t=payments[0];
+        if(!['w | Pay with TWINT','w | Pay with Card','shopify_payments'].includes(t.gateway)||t.currency!=='CHF'||!t.processed_at||localDate(new Date(t.processed_at))!==date||cents(t.amount)!==gross||!t.id)fail();
+        result.push({id:String(o.id),name:o.name,gross,vat,paymentId:String(t.id),gateway:t.gateway});
+      }
+      if(new Set(result.map(o=>o.id)).size!==result.length)fail();
+      return {summary,orders:result};
+    }};
+
 }
