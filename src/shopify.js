@@ -1,158 +1,66 @@
-// src/shopify.js
-import axios from "axios";
-import { saveDaySummary } from "./storage.js";
-
-const storeDomain = process.env.SHOPIFY_STORE_DOMAIN;
-const adminToken = process.env.SHOPIFY_ADMIN_API_ACCESS_TOKEN;
-const apiVersion = "2024-10";
-
-if (!storeDomain || !adminToken) {
-  console.warn(
-    "[WARN] Shopify-Konfiguration fehlt. Bitte SHOPIFY_STORE_DOMAIN und SHOPIFY_ADMIN_API_ACCESS_TOKEN setzen."
-  );
-}
-
-const client = axios.create({
-  baseURL: `https://${storeDomain}/admin/api/${apiVersion}`,
-  headers: {
-    "X-Shopify-Access-Token": adminToken,
-    "Content-Type": "application/json"
-  }
-});
-
-/**
- * auf 2 Nachkommastellen runden
- */
-function round2(n) {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
-
-/**
- * MWST 8.1% aus Bruttobetrag berechnen.
- * Brutto = Netto * 1.081
- * MWST = Brutto - Netto
- */
-function calcMwst81(umsatzBrutto) {
-  if (!umsatzBrutto || umsatzBrutto <= 0) return 0;
-  const netto = umsatzBrutto / 1.081;
-  return round2(umsatzBrutto - netto);
-}
-
-/**
- * Bestellungen für ein Datum (YYYY-MM-DD) aus Shopify holen.
- * - nur bezahlte Bestellungen (financial_status=paid)
- * - stornierte Bestellungen ignorieren
- * - Giftcard-Verkäufe getrennt erfassen
- */
-async function fetchOrdersForDate(date) {
-  if (!storeDomain || !adminToken) {
-    throw new Error(
-      "Shopify-Zugangsdaten fehlen (STORE_DOMAIN oder TOKEN nicht gesetzt)."
-    );
-  }
-
-  // Zeitraum des Tages in UTC (ungefähr, für viele Shops ausreichend)
-  const created_at_min = `${date}T00:00:00Z`;
-  const created_at_max = `${date}T23:59:59Z`;
-
-  const params = {
-    status: "any",
-    financial_status: "paid",
-    created_at_min,
-    created_at_max,
-    limit: 250
-  };
-
-  const orders = [];
-
-  try {
-    const res = await client.get("/orders.json", { params });
-    if (res.data && Array.isArray(res.data.orders)) {
-      orders.push(...res.data.orders);
-    }
-    // TODO: Falls du mehr als 250 Bestellungen pro Tag hast,
-    // müsste hier die Paginierung per page_info ergänzt werden.
-  } catch (err) {
-    console.error("[Shopify] Fehler beim Laden der Bestellungen:", err.message);
-    throw err;
-  }
-
-  return orders;
-}
-
-/**
- * Echte Tageszahlen aus Shopify holen und speichern.
- */
-export async function collectDayFromShopify(date) {
-  // 1. Bestellungen laden
-  const orders = await fetchOrdersForDate(date);
-
-  let totalUmsatzBrutto = 0;
-  let totalGutscheine = 0;
-
-  for (const order of orders) {
-    // Stornierte Bestellungen ignorieren
-    if (order.cancelled_at) continue;
-
-    // Zeilen durchgehen
-    if (!Array.isArray(order.line_items)) continue;
-
-    for (const line of order.line_items) {
-      const qty = line.quantity ?? 1;
-      // price = Einzelpreis; line_price = Gesamtbetrag der Zeile
-      const linePrice =
-        line.line_price != null
-          ? parseFloat(line.line_price)
-          : parseFloat(line.price) * qty;
-
-      if (isNaN(linePrice)) continue;
-
-      // Gift Cards getrennt erfassen
-      if (line.gift_card) {
-        totalGutscheine += linePrice;
-      } else {
-        totalUmsatzBrutto += linePrice;
+import {AppError,cents,dayWindow,localDate,addDays} from './model.js';
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+export function summarize(orders,date,sources=['web']) {
+  const {from,until}=dayWindow(date);
+  let gross=0,vat=0,giftCards=0,orderCount=0,skipped=0;const warnings=new Set();
+  const ids=new Set();
+  for(const o of orders){
+    if(!o.id||!o.created_at||!Number.isFinite(Date.parse(o.created_at)))throw new AppError(502,'Shopify lieferte unvollständige Bestelldaten.');
+    if(ids.has(String(o.id)))continue;ids.add(String(o.id));
+    if(Date.parse(o.created_at)<Date.parse(from)||Date.parse(o.created_at)>=Date.parse(until)||o.test||o.cancelled_at||!sources.includes(o.source_name)){skipped++;continue;}
+    if(!['paid','partially_refunded','refunded'].includes(o.financial_status)){skipped++;if(o.financial_status==='partially_paid')warnings.add('Teilzahlungen sind ausgeschlossen und müssen geprüft werden.');continue;}
+    if(o.currency!=='CHF')throw new AppError(422,'Bestellung in anderer Shop-Währung; CHF-Abgleich nicht möglich.');
+    try{
+      const total=cents(o.total_price), tax=cents(o.total_tax);
+      if(!Array.isArray(o.line_items))throw new Error('no line items');
+      let gc=0;
+      for(const l of o.line_items.filter(l=>l.gift_card)){
+        if(!Number.isSafeInteger(l.quantity)||l.quantity<=0)throw new Error('quantity');
+        const discount=(l.discount_allocations||[]).reduce((sum,x)=>sum+cents(x.amount),0);
+        gc+=cents(l.price)*l.quantity-discount;
+        if(l.tax_lines?.some(t=>cents(t.price)!==0))warnings.add('Gutschein mit Steuerbetrag; prüfen.');
       }
-    }
+      if(gc<0||gc>total||tax<0||tax>total-gc)throw new Error('invalid sums');
+      gross+=total-gc;vat+=tax;giftCards+=gc;orderCount++;
+      if(![gross,vat,giftCards].every(Number.isSafeInteger))throw new Error('overflow');
+      if(o.financial_status!=='paid'||o.refunds?.length||o.current_total_price==null||cents(o.current_total_price)!==total)
+        warnings.add('Mindestens eine Bestellung mit Rückerstattung oder Änderung – Korrekturen separat prüfen.');
+      if(o.total_outstanding!=null&&cents(o.total_outstanding)!==0)warnings.add('Offener Bestellbetrag vorhanden.');
+    }catch(e){throw new AppError(502,'Shopify-Beträge fehlen oder sind inkonsistent; kein Tagesabschluss gespeichert.');}
   }
-
-  totalUmsatzBrutto = round2(totalUmsatzBrutto);
-  totalGutscheine = round2(totalGutscheine);
-  const mwst = calcMwst81(totalUmsatzBrutto);
-
-  const summary = {
-    umsatzBrutto: totalUmsatzBrutto,
-    mwst,
-    gutscheine: totalGutscheine,
-    status: "prepared"
-  };
-
-  console.log("[Shopify] Tageszusammenfassung", date, summary);
-
-  saveDaySummary(date, summary);
-
-  return summary;
+  return {gross,vat,giftCards,orderCount,skipped,warnings:[...warnings].sort(),basis:'Bestelldatum Europe/Zurich; bezahlte Online-Bestellungen; ursprünglicher Bestellbetrag inkl. Versand und Rabatten; Gutscheine separat; Rückerstattungen separat prüfen'};
 }
-
-/**
- * Rückwirkender Import 2025:
- * Ruft intern collectDayFromShopify() pro Tag auf.
- * (je nach Shop-Größe kann das dauern – für den Start ok)
- */
-export async function collectYear2025FromShopify() {
-  const year = 2025;
-
-  for (let month = 1; month <= 12; month++) {
-    for (let day = 1; day <= 31; day++) {
-      const mm = String(month).padStart(2, "0");
-      const dd = String(day).padStart(2, "0");
-      const date = `${year}-${mm}-${dd}`;
-
-      try {
-        await collectDayFromShopify(date);
-      } catch (err) {
-        console.error("[Shopify] Fehler beim Import für Tag", date, err.message);
-      }
+export function shopifyClient(env=process.env,fetcher=fetch) {
+  const domain=env.SHOPIFY_STORE_DOMAIN?.trim().toLowerCase(),token=env.SHOPIFY_ADMIN_API_ACCESS_TOKEN;
+  const version=env.SHOPIFY_API_VERSION||'2026-10';
+  const sources=(env.SHOPIFY_ONLINE_SOURCES||'web').split(',').map(s=>s.trim()).filter(Boolean);
+  if(!domain||!/^([a-z0-9][a-z0-9-]*)\.myshopify\.com$/.test(domain)||!token||!/^\d{4}-(01|04|07|10)$/.test(version))
+    return {configured:false,async collect(){throw new AppError(503,'Shopify-Zugangsdaten fehlen oder sind ungültig.');}};
+  const origin='https://'+domain;
+  async function request(url){
+    if(new URL(url).origin!==origin)throw new AppError(502,'Ungültiger Shopify-Folgeseitenlink.');
+    for(let i=0;i<3;i++){
+      let res;try{res=await fetcher(url,{headers:{'X-Shopify-Access-Token':token,'Accept':'application/json'},signal:AbortSignal.timeout(15000),redirect:'error'});}catch{throw new AppError(502,'Shopify ist nicht erreichbar.');}
+      if(res.status===429&&i<2){await wait(Math.min(5000,1000*Number(res.headers.get('retry-after')||1)));continue;}
+      if(!res.ok)throw new AppError(502,'Shopify antwortete mit HTTP '+res.status+'. Zugang und Berechtigungen prüfen.');
+      return res;
     }
+    throw new AppError(502,'Shopify-Limit erreicht.');
   }
+  return {configured:true,sources,async collect(date){
+    if(date<addDays(localDate(),-59)){
+      const response=await request(origin+'/admin/oauth/access_scopes.json');
+      const json=await response.json();
+      if(!json.access_scopes?.some(s=>s.handle==='read_all_orders'))throw new AppError(422,'Shopify-Berechtigung read_all_orders fehlt; historische Tage können nicht zuverlässig abgerufen werden.');
+    }
+    const {from,until}=dayWindow(date);
+    const params=new URLSearchParams({status:'any',created_at_min:from,created_at_max:until,limit:'250',order:'created_at asc',fields:'id,created_at,cancelled_at,test,source_name,financial_status,currency,total_price,total_tax,current_total_price,total_outstanding,line_items,refunds'});
+    let url=origin+'/admin/api/'+version+'/orders.json?'+params;
+    const orders=[];const seen=new Set();
+    while(url){if(seen.size>=100||seen.has(url))throw new AppError(502,'Shopify-Seitenlimit überschritten; keine unvollständigen Tagesdaten gespeichert.');seen.add(url);
+      const res=await request(url);const json=await res.json();if(!Array.isArray(json.orders))throw new AppError(502,'Shopify-Antwort ist ungültig.');orders.push(...json.orders);
+      const link=res.headers.get('link')||'';url=link.match(/<([^>]+)>\s*;\s*rel="?next"?/i)?.[1]||null;
+    }
+    return summarize(orders,date,sources);
+  }};
 }
