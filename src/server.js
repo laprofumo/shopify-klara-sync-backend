@@ -50,7 +50,7 @@ export function createApp({store,shopify,klara=klaraClient({}),secret,origins=['
     active.set(date,promise);
     try{return await promise;}finally{active.delete(date);}
   }
-  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:klara.configured,klaraWriteEnabled:klara.writeEnabled,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
+  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:klara.configured,klaraWriteEnabled:klara.writeEnabled,klaraDocumentsConfigured:klara.documents?.configured||false,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
   async function tick(){
     if(scheduledRunning)return;
     scheduledRunning=true;

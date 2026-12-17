@@ -1,6 +1,7 @@
 import {AppError,cents} from './model.js';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {documentClient} from './documents.js';
 const blocked=()=>new AppError(409,'Klara-Schreibzugriff gesperrt. Keine Buchung erstellt.');
 export async function sendDayToKlara(){throw blocked();}
 const hash=o=>createHash('sha256').update(JSON.stringify(o)).digest('hex');
@@ -10,6 +11,7 @@ export function klaraClient(env=process.env,fetcher=fetch){
   let key;
   if(env.KLARA_API_KEY_FILE)key=readFileSync(env.KLARA_API_KEY_FILE,'utf8').trim();
   const configured=!!key;
+  const documents=documentClient(env,fetcher);
   const writeEnabled=configured&&env.KLARA_WRITE_ENABLED==='true'&&/^\d{4}-\d{2}-\d{2}$/.test(env.KLARA_APPROVED_DATE||'')&&/^[a-f0-9]{64}$/.test(env.KLARA_APPROVED_DIGEST||'');
   async function call(path,params={},body){
     if(!configured)throw new AppError(503,'Klara-API-Schlüssel fehlt.');
@@ -51,16 +53,18 @@ export function klaraClient(env=process.env,fetcher=fetch){
     if(draft.digest!==body.digest)fail('Vorschau hat sich geändert; neue Freigabe erforderlich.');
     // Historical VAT filing and supporting-document review must be confirmed out of band.
     if(env.KLARA_VAT_PERIOD_REVIEWED!=='true'||env.KLARA_EVIDENCE_REVIEWED!=='true')throw blocked();
+    if(!documents.configured)throw new AppError(409,'Belegupload nicht eingerichtet. Keine Buchung erstellt.');
     if(!store.reserveBooking(date).reserved)throw blocked();
     let id=null;
     try{
-      const {data}=await call('bookings',{autoCalculateVat:true},draft.payload);
+      const documentId=await documents.upload(draft,store);
+      const {data}=await call('bookings',{autoCalculateVat:true},{...draft.payload,documentIds:[documentId]});
       id=String(data?.id||'');if(!/^\d+$/.test(id))throw Error('missing id');
       const {data:check}=await call('bookings/'+id);
       const g=draft.summary.gross,v=draft.summary.vat;
-      if(check.bookingDate!==date||!Array.isArray(check.lines)||sum(check.lines,'DEBIT',1101)!==g||sum(check.lines,'CREDIT',3000)!==g-v||sum(check.lines,'CREDIT',2200)!==v||check.lines.reduce((n,l)=>n+cents(l.amount),0)!==2*g)throw Error('readback mismatch');
+      if(!check.documentIds?.includes(documentId)||check.bookingDate!==date||!Array.isArray(check.lines)||sum(check.lines,'DEBIT',1101)!==g||sum(check.lines,'CREDIT',3000)!==g-v||sum(check.lines,'CREDIT',2200)!==v||check.lines.reduce((n,l)=>n+cents(l.amount),0)!==2*g)throw Error('readback mismatch');
       store.bookingOutcome(date,'booked',id);return store.getDay(date);
     }catch{store.bookingOutcome(date,'uncertain',/^\d+$/.test(id||'')?id:null);throw new AppError(502,'Buchungsstatus unklar. Klara-Journal manuell prüfen; keine Wiederholung zulässig.');}
   }
-  return {configured,writeEnabled,preview,send};
+  return {configured,writeEnabled,preview,send,documents};
 }
