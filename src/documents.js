@@ -10,20 +10,21 @@ const safeText=s=>String(s).normalize('NFKD').replace(/[\u0300-\u036f]/g,'').rep
 function atomic(path,contents){const tmp=path+'.'+randomUUID()+'.tmp';try{writeFileSync(tmp,contents,{mode:0o600,flag:'wx',flush:true});renameSync(tmp,path);}finally{if(existsSync(tmp))unlinkSync(tmp);}}
 export function receiptPdf(draft){
   validDate(draft.date);
-  if(!draft.orders?.length||draft.orders.reduce((n,o)=>n+o.gross,0)!==draft.summary.gross||draft.orders.reduce((n,o)=>n+o.vat,0)!==draft.summary.vat)throw err('Belegdaten stimmen nicht mit dem Tagesabschluss überein.');
+  if(!/^[a-f0-9]{64}$/.test(draft.digest||'')||!draft.orders?.length||draft.orders.reduce((n,o)=>n+o.gross,0)!==draft.summary.gross||draft.orders.reduce((n,o)=>n+o.vat,0)!==draft.summary.vat)throw err('Belegdaten stimmen nicht mit dem Tagesabschluss überein.');
   const pages=[];const pdfText=(x,y,size,s,bold=false)=>`BT /${bold?'F2':'F1'} ${size} Tf ${x} ${y} Td (${safeText(s)}) Tj ET\n`;
   const count=Math.ceil(draft.orders.length/12);
   for(let i=0;i<count;i++){
-    let p='0.08 0.22 0.19 rg\n'+pdfText(42,790,11,'LA PROFUMOTECA GMBH',true)+pdfText(42,756,23,'Shopify-Tagesabschluss',true)+pdfText(42,733,11,'Sammelbeleg aus Shopify-Bestell- und Zahlungsdaten')+pdfText(42,706,13,'Datum: '+draft.date+'  |  CHF '+money(draft.summary.gross),true)+pdfText(42,680,10,'Bestellung / Zahlung                         Brutto          Netto          MWST');
+    let p='0.08 0.22 0.19 rg\n'+pdfText(42,790,11,'LA PROFUMOTECA GMBH',true)+pdfText(42,756,23,'Shopify-Tagesabschluss',true)+pdfText(42,733,11,'Sammelbeleg aus Shopify-Bestell- und Zahlungsdaten')+pdfText(42,706,13,'Datum: '+draft.date+'  |  CHF '+money(draft.summary.gross),true)+pdfText(42,680,10,'Bestellung / Zahlung',true)+pdfText(320,680,10,'Brutto',true)+pdfText(400,680,10,'Netto',true)+pdfText(485,680,10,'MWST',true);
     let y=656;
     for(const o of draft.orders.slice(i*12,(i+1)*12)){
       p+=pdfText(42,y,11,o.name,true)+pdfText(320,y,10,money(o.gross))+pdfText(400,y,10,money(o.gross-o.vat))+pdfText(485,y,10,money(o.vat));
       p+=pdfText(42,y-14,8,'Bestell-ID '+o.id+' | Transaktion '+o.paymentId+' | '+o.gateway);
       y-=42;
     }
-    p+=pdfText(42,129,11,'Gesamttag: Brutto CHF '+money(draft.summary.gross)+' | Netto CHF '+money(draft.summary.gross-draft.summary.vat)+' | MWST CHF '+money(draft.summary.vat),true);
-    p+=pdfText(42,110,9,'Standard-MWST 8.1%, pro Bestellung gerundet. Nur Online-Shop. Keine Kundenrechnung.');
-    p+=pdfText(42,91,9,'Quelle: Shopify Admin API, erfolgreiche Zahlungstransaktionen. Beleg-ID: '+draft.date);
+    const totalY=Math.max(129,y-10);
+    p+=pdfText(42,totalY,11,'Gesamttag: Brutto CHF '+money(draft.summary.gross)+' | Netto CHF '+money(draft.summary.gross-draft.summary.vat)+' | MWST CHF '+money(draft.summary.vat),true);
+    p+=pdfText(42,totalY-19,9,'Standard-MWST 8.1%, pro Bestellung gerundet. Nur Online-Shop. Keine Kundenrechnung.');
+    p+=pdfText(42,totalY-38,9,'Quelle: Shopify Admin API, erfolgreiche Zahlungstransaktionen. Beleg-ID: '+draft.date);
     p+=pdfText(42,72,8,'Pruefsumme: '+draft.digest)+pdfText(42,53,9,'Seite '+(i+1)+' / '+count);
     pages.push(p);
   }
@@ -59,7 +60,8 @@ export function documentClient(env=process.env,fetcher=fetch){
     const key=readFileSync(env.KLARA_API_KEY_FILE,'utf8').trim();
     const [a,b]=await Promise.all([request('/core/v1/accounting/companies/current',{headers:{'X-API-KEY':key}}),request('/core/v1/accounting/companies/current',{headers:{Authorization:'Bearer '+t.accessToken}})]);
     const [ka,ba]=await Promise.all([a.json(),b.json()]);
-    if(String(ka.id??ka.companyId)!==String(t.companyId)||String(ba.id??ba.companyId)!==String(t.companyId))throw err('Klara-Token gehört nicht zur Buchhaltungsfirma.');
+    const companyUri='/luz_compensation/api/'+t.tenantId+'/companies/'+t.companyId;
+    if(ka.companyUri!==companyUri||ba.companyUri!==companyUri)throw err('Klara-Token gehört nicht zur Buchhaltungsfirma.');
     // Record before external write; ambiguous uploads may never be repeated automatically.
     store.setSetting('receipt:'+draft.date,JSON.stringify({sha,digest:draft.digest,state:'uploading',filename}));
     const form=new FormData();form.append('category','LIABILITY_UPLOAD');form.append('file',new Blob([pdf],{type:'application/pdf'}),filename);

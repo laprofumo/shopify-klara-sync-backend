@@ -18,7 +18,7 @@ function equal(a,b){return timingSafeEqual(createHash('sha256').update(a).digest
 const safeDate=d=>{validDate(d);if(d>=localDate())throw new AppError(400,'Nur abgeschlossene Tage (bis gestern) sind zulässig.');return d;};
 export function createApp({store,shopify,klara=klaraClient({}),secret,origins=['https://dashing-pika-cb19be.netlify.app'],clock=()=>new Date(),automatic=true,autoFrom=null}){
   if(typeof secret!=='string'||secret.length<32)throw Error('CONNECTOR_ACCESS_TOKEN muss mindestens 32 Zeichen haben.');
-  const active=new Map();let scheduledRunning=false;
+  const active=new Map();let scheduledRunning=false;let nextTokenCheck=0;
   const autoEnabled=()=>store.setting('auto_enabled')==null?automatic:store.setting('auto_enabled')==='true';
   const importStatus=()=>JSON.parse(store.setting('import_job')||'null');
   const saveImport=job=>store.setSetting('import_job',JSON.stringify(job));
@@ -50,12 +50,13 @@ export function createApp({store,shopify,klara=klaraClient({}),secret,origins=['
     active.set(date,promise);
     try{return await promise;}finally{active.delete(date);}
   }
-  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:klara.configured,klaraWriteEnabled:klara.writeEnabled,klaraDocumentsConfigured:klara.documents?.configured||false,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
+  function status(){return {shopifyConfigured:shopify.configured,klaraConnected:klara.configured,klaraWriteEnabled:klara.writeEnabled,klaraDocumentsConfigured:klara.documents?.configured||false,klaraTokenHealth:store.setting('klara_token_health')||null,storage:'sqlite',automatic:autoEnabled(),importJob:importStatus(),autoFrom:store.setting('auto_from')||autoFrom,lastAutomatic:store.setting('auto_last')||null,timezone:'Europe/Zurich',cutoff:'02:15',onlineSources:shopify.sources||[]};}
   async function tick(){
     if(scheduledRunning)return;
     scheduledRunning=true;
     try{
       const now=clock();
+      if(klara.documents?.configured&&+now>=nextTokenCheck){nextTokenCheck=+now+3600000;try{await klara.documents.refresh();store.setSetting('klara_token_health','ok');}catch(e){store.setSetting('klara_token_health','error');store.log(null,'klara_token_error',{message:e instanceof AppError?e.message:'Token-Prüfung fehlgeschlagen.'});}}
       const hhmm=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Zurich',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(now);
       const today=localDate(now),yesterday=addDays(today,-1),lastEligible=hhmm>='02:15'?yesterday:addDays(today,-2);
       if(autoEnabled()&&!store.setting('auto_from')){const start=autoFrom||yesterday;validDate(start);store.setSetting('auto_from',start);store.log(null,'scheduler_initialized',{from:start,timezone:'Europe/Zurich',cutoff:'02:15'});}

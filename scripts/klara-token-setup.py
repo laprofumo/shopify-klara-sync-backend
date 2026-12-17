@@ -18,13 +18,13 @@ def call(path, form=None, headers=None):
 def main():
     key=(ROOT/'klara.key').read_text().strip()
     current=call('/core/v1/accounting/companies/current',headers={'X-API-KEY':key})
-    company_id=str(current.get('id',current.get('companyId','')))
+    company_uri=current['companyUri']; company_id=company_uri.rsplit('/',1)[-1]; tenant_id=company_uri.split('/')[-3]
     if not company_id.isdigit():
         raise ValueError('company id missing')
     username=input('KLARA Benutzername (E-Mail): ').strip()
     password=getpass.getpass('KLARA Passwort (unsichtbar): ')
     tenants=call('/core/latest/tenants',{'username':username,'password':password})
-    match=[t for t in tenants if str(t['company_id'])==company_id]
+    match=[t for t in tenants if str(t['company_id'])==company_id and t['tenant_id']==tenant_id]
     if len(match)!=1:
         raise ValueError('company mismatch')
     tenant=match[0]
@@ -32,7 +32,7 @@ def main():
     password=None
     access=j['access_token']; refresh=j['refreshToken']
     check=call('/core/v1/accounting/companies/current',headers={'Authorization':'Bearer '+access})
-    if str(check.get('id',check.get('companyId','')))!=company_id:
+    if check.get('companyUri')!=company_uri:
         raise ValueError('token company mismatch')
     state=dict(companyId=company_id,tenantId=tenant['tenant_id'],accessToken=access,refreshToken=refresh,expiresAt=int(time.time()*1000)+int(j['expires_in'])*1000,refreshExpiresAt=int(time.time()*1000)+int(j['refresh_expires_in'])*1000)
     folder=ROOT/'data'/'klara-auth'

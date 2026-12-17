@@ -13,7 +13,7 @@ test('Klara: Vorschau ohne POST, exakte Rundung, Freigabe und Doppelbuchungssper
  const shopify={async bookingOrders(){return {summary:{gross:4600,vat:344,giftCards:0,orderCount:2,warnings:[]},orders:[order,{...order,id:'124',name:'N.1428',paymentId:'457'}]};}};
  let posts=0,duplicate=false,timeout=false;
  const mock=async(url,opts)=>{let data;
-  if(String(url).includes('/companies/current'))data={id:1};
+  if(String(url).includes('/companies/current'))data={companyUri:'/luz_compensation/api/tenant/companies/1'};
   else if(String(url).includes('/documents'))data={documentId:'doc-123'};
   else if(opts.method==='POST'){posts++;if(timeout)throw Error('timeout');data={id:123};}
   else if(new URL(url).pathname.endsWith('/bookings/123'))data={bookingDate:date,documentIds:['doc-123'],lines:[{side:'DEBIT',accountCode:1101,amount:46},{side:'CREDIT',accountCode:3000,amount:42.56},{side:'CREDIT',accountCode:2200,amount:3.44}]};
