@@ -1,8 +1,8 @@
 FROM node:24-alpine
 WORKDIR /app
-COPY package.json ./
-COPY src ./src
-COPY scripts ./scripts
+COPY --chown=node:node package.json ./
+COPY --chown=node:node src ./src
+COPY --chown=node:node scripts ./scripts
 RUN mkdir -p /data && chown node:node /data
 ENV NODE_ENV=production DATA_DIR=/data PORT=3000
 USER node
